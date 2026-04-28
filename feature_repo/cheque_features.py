@@ -67,12 +67,12 @@ cheque_hf_source = RaySource(
     name="cheque_hf_source",
     reader_type="huggingface",
     reader_options={
-        "dataset_name": "shivalikasingh/cheques_sample_data",
+        "dataset_name": "cheques_sample_data",
         "split":        "train[:5]",    # smoke-test slice; change to "train" for full run
     },
     timestamp_field="event_timestamp",
     description=(
-        "HuggingFace shivalikasingh/cheques_sample_data (test split). "
+        "HuggingFace cheques_sample_data (test split). "
         "Loaded at feast materialize time via ray.data.from_huggingface(). "
         "Each row: image (bytes dict), ground_truth (JSON str)."
     ),

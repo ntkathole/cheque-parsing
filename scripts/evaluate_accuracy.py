@@ -10,7 +10,7 @@ Usage (from the cheque-parsing root):
     python scripts/evaluate_accuracy.py --split test --num-samples 200
 
 The script:
-1. Loads ground-truth labels from HuggingFace (shivalikasingh/cheques_sample_data).
+1. Loads ground-truth labels from HuggingFace (cheques_sample_data).
 2. Fetches the corresponding OCR features from the Feast online store.
 3. Computes exact-match and character-level accuracy per field and overall.
 """
@@ -78,7 +78,7 @@ FIELD_MAP = {
 def evaluate(split: str, num_samples: int):
     print(f"\nLoading dataset split={split}, samples={num_samples} …")
     dataset = load_dataset(
-        "shivalikasingh/cheques_sample_data",
+        "cheques_sample_data",
         split=split,
         trust_remote_code=True,
     )

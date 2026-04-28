@@ -16,7 +16,7 @@ pipes the resulting Dataset straight into the transformation DAG.
 cheque_hf_source = RaySource(
     reader_type = "huggingface",
     reader_options = {
-        "dataset_name": "shivalikasingh/cheques_sample_data",
+        "dataset_name": "cheques_sample_data",
         "split": "test",
     },
 )

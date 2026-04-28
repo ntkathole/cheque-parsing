@@ -4,7 +4,7 @@ registry: data/registry.db
 
 # ──────────────────────────────────────────────────────────────────
 # Data source: cheque_hf_source (RaySource, reader_type="huggingface")
-#   Reads shivalikasingh/cheques_sample_data directly from HuggingFace.
+#   Reads cheques_sample_data directly from HuggingFace.
 #   All feature computation happens
 #   inside RayTransformation UDFs during `feast materialize`.
 #
