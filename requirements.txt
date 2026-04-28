@@ -1,0 +1,19 @@
+# Feast with all required extras.
+#
+#   docling  – Docling OCR library (pinned by feast to a tested version)
+#   rag      – transformers + datasets  (CLIP model + HuggingFace dataset loading)
+#   ray      – ray for RayOfflineStore and RayComputeEngine
+#   pytorch  – torch + torchvision (CLIP ViT-B/32 inference)
+#
+feast[docling,rag,ray,pytorch]
+
+# feast[ray] installs only the ray core package.
+# ray[data] is required for RayOfflineStore (ray.data.Dataset reads).
+ray[data]>=2.47.0
+
+# EasyOCR is an optional docling backend.
+# Required because cheque_features.py uses EasyOcrOptions.
+easyocr>=1.7.1
+
+# Accuracy chart in the demo notebook.
+matplotlib>=3.7.0

@@ -1,0 +1,69 @@
+project: cheque_parsing
+provider: local
+registry: data/registry.db
+
+# ──────────────────────────────────────────────────────────────────
+# Data source: cheque_hf_source (RaySource, reader_type="huggingface")
+#   Reads shivalikasingh/cheques_sample_data directly from HuggingFace.
+#   All feature computation happens
+#   inside RayTransformation UDFs during `feast materialize`.
+#
+# Ray is used at TWO Feast layers:
+#
+#  1. offline_store: type: ray
+#       RayOfflineStore – resolves RaySource → ray.data.Dataset and
+#       performs point-in-time correct joins via ray.data.
+#
+#  2. batch_engine: type: ray.engine
+#       RayComputeEngine – executes BatchFeatureView RayTransformation
+#       UDFs as DAG nodes (RayReadNode → RayTransformationNode → RayWriteNode):
+#         cheque_features    → _DoclingOCRWorker  (Docling EasyOCR)
+#         cheque_embeddings  → _ChequeImageEmbedder (CLIP ViT-B/32)
+# ──────────────────────────────────────────────────────────────────
+
+offline_store:
+  type: ray
+  # Intermediate / saved-dataset staging path
+  storage_path: /tmp/cheque-ray-storage
+  # "auto"  – connects to the running local Ray cluster via GCS discovery.
+  #           Start the cluster first:
+  #
+  #   RAY_ENABLE_MAC_LARGE_OBJECT_STORE=1 \
+  #   ray start --head \
+  #     --dashboard-host=0.0.0.0 --dashboard-port=8265 \
+  #     --num-cpus=$(nproc) --num-gpus=0 \
+  #     --object-store-memory=2147483648 \   # 2 GB; keeps RAM free for OCR models
+  #     --port=6380
+  #
+  #   Dashboard: http://127.0.0.1:8265
+  #
+  # For a remote standalone cluster use the GCS address directly:
+  #   ray_address: "host:port"
+  # For KubeRay: set use_kuberay: true and kuberay_conf instead.
+  # NOTE: ray:// (Ray Client protocol) is NOT supported for Ray Data;
+  #       always use "auto" or a GCS address.
+  ray_address: "auto"
+  # Tuned for 12-CPU / 36 GB machines. Adjust for your cluster.
+  broadcast_join_threshold_mb: 256   # small image dataset fits in broadcast join
+  enable_distributed_joins: true
+  max_parallelism_multiplier: 4      # allow Ray to schedule up to 4×num_cpus tasks
+  target_partition_size_mb: 32       # small images → smaller partitions are fine
+  enable_ray_logging: false
+
+# RayComputeEngine drives BatchFeatureView transformation execution.
+# It constructs a DAG of RayReadNode → RayTransformationNode → RayWriteNode
+# and executes it on the Ray cluster during feast materialize.
+batch_engine:
+  type: ray.engine
+  ray_address: "auto"
+  staging_location: /tmp/cheque-ray-storage
+  broadcast_join_threshold_mb: 256
+  enable_ray_logging: false
+
+online_store:
+  type: sqlite
+  path: data/online_store.db
+
+entity_key_serialization_version: 3
+auth:
+  type: no_auth
