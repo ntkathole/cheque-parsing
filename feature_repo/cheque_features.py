@@ -109,12 +109,21 @@ class _DoclingOCRWorker:
     ]
 
     def __init__(self):
+        import os
+
         from docling.datamodel.base_models import InputFormat
         from docling.datamodel.pipeline_options import (
             EasyOcrOptions,
             PdfPipelineOptions,
         )
         from docling.document_converter import DocumentConverter, ImageFormatOption
+
+        # FEAST_OCR_DEVICE controls EasyOCR's use_gpu flag.
+        # "auto" (default) → use GPU if available (MPS on Apple Silicon, CUDA on NVIDIA).
+        # "cpu"            → force CPU; required when running concurrency > 1
+        #                    on Apple Silicon (MPS is non-reentrant).
+        _device = os.environ.get("FEAST_OCR_DEVICE", "auto").lower()
+        _use_gpu = _device != "cpu"
 
         opts = PdfPipelineOptions()
         opts.do_ocr                    = True
@@ -128,9 +137,7 @@ class _DoclingOCRWorker:
         opts.do_picture_description    = False
         opts.ocr_options               = EasyOcrOptions(
             lang=["en"],
-            # use_gpu=True lets EasyOCR use MPS (Apple Silicon GPU) for
-            # inference, which is significantly faster than CPU on M-series.
-            use_gpu=True,
+            use_gpu=_use_gpu,
             confidence_threshold=0.2,
         )
         self._converter = DocumentConverter(
@@ -272,27 +279,35 @@ def _ocr_transform(ds: ray.data.Dataset) -> ray.data.Dataset:
     Each Ray worker loads the DocumentConverter exactly once via
     the stateful _DoclingOCRWorker class.
 
-    Concurrency tuned for 12-CPU / 36 GB machines:
-      concurrency=8  – leaves ~2 CPUs for Ray overhead; each Docling
-                       worker holds ~1.5–2 GB RAM (models + image).
-      batch_size=1   – one image per batch so each actor stays busy
-                       and finishes quickly; avoids one slow image
-                       stalling an entire 2-image batch.
-
-    repartition(concurrency) before map_batches is critical: HuggingFace
-    datasets arrive as a single block regardless of row count, which
-    forces all batches to execute serially in one actor.  Splitting into
-    one block per worker lets all actors start immediately.
-
     concurrency=1: EasyOCR loads a ~500 MB model; MPS (Apple Silicon GPU)
     is a single device so only one worker can use it at a time anyway.
     A single actor processes all batches with the model loaded once,
     keeping total RAM well under 4 GB and avoiding swapping.
+
+    repartition before map_batches is critical for streaming writes.
+    HuggingFace datasets arrive as one large block regardless of row
+    count.  With concurrency=1, the actor processes all batch_size=1
+    mini-batches inside that one block and returns ONE output block at
+    the very end — i.e. the downstream write stage gets nothing until
+    every single image is OCR'd.  By repartitioning to one block per
+    row first, each completed OCR batch immediately produces one output
+    block which flows through filter → dedup → write without waiting
+    for the remaining images.
+
+    Concurrency is read from FEAST_OCR_CONCURRENCY (injected via
+    feature_store.yaml → batch_engine.ray_conf.runtime_env.env_vars).
+    Default 1 is correct for MPS (Apple Silicon single GPU).
+    Set higher only when FEAST_OCR_DEVICE=cpu on multi-core machines.
     """
+    import os
+
+    # One block per row → streaming writes; cap at 9 999 (safe for any dataset size).
+    ds = ds.repartition(min(ds.count(), 9999))
+    _concurrency = int(os.environ.get("FEAST_OCR_CONCURRENCY", "1"))
     return ds.map_batches(
         _DoclingOCRWorker,
         batch_size=1,
-        concurrency=1,
+        concurrency=_concurrency,
         zero_copy_batch=False,
     )
 
@@ -351,16 +366,27 @@ class _ChequeImageEmbedder:
     MODEL_ID = "openai/clip-vit-base-patch32"
 
     def __init__(self):
+        import os
+
         import torch
         from transformers import CLIPModel, CLIPProcessor
 
-        if torch.cuda.is_available():
-            self._device = "cuda"
-        elif torch.backends.mps.is_available():
-            # Apple Silicon Metal Performance Shaders
-            self._device = "mps"
+        # FEAST_EMBED_DEVICE controls the PyTorch device for CLIP inference.
+        # "auto" (default) → cuda > mps > cpu priority (standard PyTorch detection).
+        # "cpu"            → force CPU; required when running concurrency > 1
+        #                    on Apple Silicon (MPS is non-reentrant).
+        # "cuda" / "mps"   → explicit device override.
+        _device_pref = os.environ.get("FEAST_EMBED_DEVICE", "auto").lower()
+        if _device_pref == "auto":
+            if torch.cuda.is_available():
+                self._device = "cuda"
+            elif torch.backends.mps.is_available():
+                self._device = "mps"
+            else:
+                self._device = "cpu"
         else:
-            self._device = "cpu"
+            self._device = _device_pref
+
         self._processor = CLIPProcessor.from_pretrained(self.MODEL_ID)
         self._model = CLIPModel.from_pretrained(self.MODEL_ID).to(self._device)
         self._model.eval()
@@ -416,24 +442,26 @@ def _embedding_transform(ds: ray.data.Dataset) -> ray.data.Dataset:
     """
     RayTransformation UDF: JPEG/PNG bytes → PIL → CLIP ViT-B/32 embeddings.
 
-    Concurrency tuned for Apple Silicon (MPS) / 36 GB machines:
-      concurrency=4  – MPS inference is sequential (one device), but 4
-                       workers pipeline CPU-side pre-processing (PIL
-                       decode, CLIPProcessor) ahead of MPS.
-      batch_size=1   – one image per batch; matches repartition granularity
-                       so every actor gets work immediately.
+    concurrency=1 (default): CLIP ViT-B/32 on MPS is a single GPU device;
+    one actor holds the model loaded and processes all batches sequentially
+    without the overhead of model copies or MPS contention.
 
-    repartition(concurrency) mirrors _ocr_transform: the HuggingFace source
-    arrives as a single block, so we must split it explicitly.
+    repartition mirrors _ocr_transform — see that function's docstring for
+    the full explanation of why this is required for streaming writes.
 
-    concurrency=1: CLIP ViT-B/32 on MPS is a single GPU device; one actor
-    holds the model loaded and processes all batches sequentially without
-    the overhead of model copies or MPS contention.
+    Concurrency is read from FEAST_EMBED_CONCURRENCY (injected via
+    feature_store.yaml → batch_engine.ray_conf.runtime_env.env_vars).
+    Default 1 is correct for MPS (Apple Silicon single GPU).
+    Set higher only when FEAST_EMBED_DEVICE=cpu on multi-core machines.
     """
+    import os
+
+    ds = ds.repartition(min(ds.count(), 9999))
+    _concurrency = int(os.environ.get("FEAST_EMBED_CONCURRENCY", "1"))
     return ds.map_batches(
         _ChequeImageEmbedder,
         batch_size=1,
-        concurrency=1,
+        concurrency=_concurrency,
         zero_copy_batch=False,
     )
 

@@ -59,6 +59,49 @@ batch_engine:
   staging_location: /tmp/cheque-ray-storage
   broadcast_join_threshold_mb: 256
   enable_ray_logging: false
+  # SQLite only allows one concurrent writer; set to 1 to avoid
+  # "database is locked" errors during feast materialize.
+  # Increase this for online stores that support parallel writes
+  # (e.g. Redis, DynamoDB, Bigtable).
+  write_concurrency: 1
+  ray_conf:
+    runtime_env:
+      env_vars:
+        # ── Module availability ───────────────────────────────────────────────
+        # Makes cheque_features.py importable on every Ray worker without
+        # uploading a working_dir archive.  All workers on a single-machine
+        # cluster share the host filesystem, so PYTHONPATH is sufficient.
+        # For a multi-node cluster, replace with:
+        #   working_dir: /Users/nikhilkathole/rhoai/feast-projects/cheque-parsing/feature_repo
+        PYTHONPATH: "/Users/nikhilkathole/rhoai/feast-projects/cheque-parsing/feature_repo"
+
+        # ── Device selection ──────────────────────────────────────────────────
+        # "auto"   EasyOCR / PyTorch auto-detect the best device:
+        #          MPS on Apple Silicon, CUDA on NVIDIA, CPU otherwise.
+        # "cpu"    Force CPU inference.  Required when FEAST_*_CONCURRENCY > 1
+        #          on Apple Silicon: MPS is a single non-reentrant device and
+        #          multiple actors sharing it cause errors or silent serialisation.
+        # "cuda"   Force NVIDIA CUDA GPU (FEAST_EMBED_DEVICE only).
+        # "mps"    Force Apple Silicon Metal (FEAST_EMBED_DEVICE only).
+        FEAST_OCR_DEVICE: "auto"
+        FEAST_EMBED_DEVICE: "auto"
+
+        # ── Worker concurrency ────────────────────────────────────────────────
+        # Controls the `concurrency` argument passed to Ray Data map_batches
+        # for OCR and embedding actors respectively.
+        #
+        # MPS  (Apple Silicon) → must be 1.  Single non-reentrant GPU device;
+        #      FEAST_*_DEVICE must remain "auto" or "mps".
+        #
+        # CPU  (FEAST_*_DEVICE=cpu) → number of parallel CPU actors.
+        #      Each EasyOCR actor uses ~1 CPU core + ~500 MB RAM.
+        #      Each CLIP actor uses   ~1 CPU core + ~400 MB RAM.
+        #      Safe starting point: floor(available_cores / 2).
+        #
+        # Multi-GPU → set equal to the number of GPUs; also set
+        #      FEAST_*_DEVICE=cuda and configure num_gpus in worker_task_options.
+        FEAST_OCR_CONCURRENCY: "1"
+        FEAST_EMBED_CONCURRENCY: "1"
 
 online_store:
   type: sqlite

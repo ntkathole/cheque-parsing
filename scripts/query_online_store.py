@@ -4,16 +4,21 @@ Query the cheque-parsing Feast online store.
 
 Subcommands
 ───────────
-  list        Show how many cheques are in each feature view.
-  lookup      Retrieve OCR + embedding features for one cheque by index.
-  search      Find the N most similar cheques to a query cheque via CLIP embeddings.
-  sample      Pretty-print OCR results for a random sample of cheques.
+  list          Show how many cheques are in each feature view.
+  lookup        Retrieve OCR + embedding features for one cheque by index.
+  search        Find the N most similar cheques to a query cheque via CLIP embeddings.
+  text-search   Semantic search: find cheques matching a free-text description via CLIP.
+  filter        Filter cheques by OCR fields (payee, bank, amount, date).
+  sample        Pretty-print OCR results for a random sample of cheques.
 
 Usage (from the cheque-parsing root)
 ──────────────────────────────────────
   python scripts/query_online_store.py list
   python scripts/query_online_store.py lookup --index 42
   python scripts/query_online_store.py search --index 7 --top-k 5
+  python scripts/query_online_store.py text-search --query "HDFC bank five thousand" --top-k 5
+  python scripts/query_online_store.py filter --bank "HDFC" --top-k 10
+  python scripts/query_online_store.py filter --payee "John" --amount "5000"
   python scripts/query_online_store.py sample --n 10
 """
 
@@ -353,6 +358,214 @@ def cmd_sample(args):
           f"{filled} ({filled*100//total if total else 0}%) with ≥40% field extraction\n")
 
 
+# ── text-search helpers ───────────────────────────────────────────────────────
+
+_CLIP_MODEL_ID = "openai/clip-vit-base-patch32"
+
+
+def _encode_text_query(query: str) -> list[float]:
+    """
+    Encode a free-text query with the CLIP text encoder.
+
+    Returns a 512-dim L2-normalised vector in the same embedding space as
+    the stored CLIP image embeddings, enabling cosine-similarity ranking.
+    """
+    import torch
+    from transformers import CLIPModel, CLIPProcessor
+
+    device = "cpu"  # text encoding is fast on CPU; avoids MPS contention
+    processor = CLIPProcessor.from_pretrained(_CLIP_MODEL_ID)
+    model = CLIPModel.from_pretrained(_CLIP_MODEL_ID).to(device)
+    model.eval()
+
+    inputs = processor(text=[query], return_tensors="pt", padding=True)
+    inputs = {k: v.to(device) for k, v in inputs.items()}
+    with torch.no_grad():
+        feat = model.get_text_features(**inputs)
+        feat = feat / feat.norm(dim=-1, keepdim=True)
+    return feat.squeeze().cpu().tolist()
+
+
+def _load_all_embeddings() -> list[tuple[int, list[float]]]:
+    """Load every (cheque_id, image_embedding) pair from SQLite."""
+    import sqlite3
+    from feast.protos.feast.types.Value_pb2 import Value
+    from feast.infra.key_encoding_utils import deserialize_entity_key
+
+    db = REPO_PATH / "data" / "online_store.db"
+    conn = sqlite3.connect(db)
+    rows = conn.execute(
+        "SELECT entity_key, value FROM cheque_parsing_cheque_embeddings "
+        "WHERE feature_name='image_embedding'"
+    ).fetchall()
+    conn.close()
+
+    result: list[tuple[int, list[float]]] = []
+    for ek_bytes, val_bytes in rows:
+        try:
+            ek = deserialize_entity_key(ek_bytes, 3)
+            cid = ek.entity_values[0].int64_val
+        except Exception:
+            continue
+        v = Value()
+        v.ParseFromString(val_bytes)
+        if v.WhichOneof("val") == "float_list_val":
+            result.append((cid, list(v.float_list_val.val)))
+    return result
+
+
+def _load_all_ocr_features() -> dict[int, dict]:
+    """Load every cheque's OCR feature fields from SQLite."""
+    import sqlite3
+    from collections import defaultdict
+    from feast.protos.feast.types.Value_pb2 import Value
+    from feast.infra.key_encoding_utils import deserialize_entity_key
+
+    db = REPO_PATH / "data" / "online_store.db"
+    conn = sqlite3.connect(db)
+    rows = conn.execute(
+        "SELECT entity_key, feature_name, value FROM cheque_parsing_cheque_features"
+    ).fetchall()
+    conn.close()
+
+    by_entity: dict[int, dict] = defaultdict(dict)
+    for ek_bytes, fname, val_bytes in rows:
+        try:
+            ek = deserialize_entity_key(ek_bytes, 3)
+            cid = ek.entity_values[0].int64_val
+        except Exception:
+            continue
+        v = Value()
+        v.ParseFromString(val_bytes)
+        vtype = v.WhichOneof("val")
+        if vtype == "string_val":
+            by_entity[cid][fname] = v.string_val
+        elif vtype == "float_val":
+            by_entity[cid][fname] = round(v.float_val, 4)
+    return dict(by_entity)
+
+
+def _print_results_table(
+    ranked: list[tuple[float, int]],
+    ocr: dict[int, dict],
+    score_label: str = "score",
+) -> None:
+    """Print a formatted results table shared by text-search and filter."""
+    print(f"\n  {'#':<4} {score_label:<10} {'bank':<22} {'amount':<12} {'payee':<24} cheque_id")
+    print("  " + "─" * 82)
+    for rank, (score, cid) in enumerate(ranked, 1):
+        f = ocr.get(cid, {})
+        score_str = f"{score:.4f}" if isinstance(score, float) else str(score)
+        print(
+            f"  {rank:<4} {score_str:<10} "
+            f"{(f.get('bank_name') or '—'):<22} "
+            f"{(f.get('amt_in_figures') or '—'):<12} "
+            f"{(f.get('payee_name') or '—'):<24} "
+            f"{cid}"
+        )
+
+
+# ── new subcommands ───────────────────────────────────────────────────────────
+
+def cmd_text_search(args):
+    """
+    Semantic text-to-image search using CLIP.
+
+    Encodes the query string with the CLIP text encoder (same model used to
+    produce the stored image embeddings), then ranks all 2 800 cheques by
+    cosine similarity.  No image decoding required at query time.
+    """
+    query: str = args.query
+    top_k: int = args.top_k
+
+    print(f"\nEncoding query: \"{query}\" …")
+    query_emb = _encode_text_query(query)
+    print(f"  Query vector: dim={len(query_emb)}, norm≈{sum(x*x for x in query_emb)**0.5:.4f}")
+
+    print("Loading image embeddings from online store …")
+    all_embs = _load_all_embeddings()
+    if not all_embs:
+        sys.exit("[ERROR] No embeddings found. Run `feast materialize` first.")
+    print(f"  Loaded {len(all_embs)} cheque embeddings.")
+
+    # Rank by cosine similarity (embeddings are L2-normalised → dot product suffices)
+    scored = sorted(
+        ((_cosine_similarity(query_emb, emb), cid) for cid, emb in all_embs),
+        reverse=True,
+    )
+    top = scored[:top_k]
+
+    print(f"\nTop-{top_k} cheques for query: \"{query}\"")
+    ocr = _load_all_ocr_features()
+    _print_results_table(top, ocr, score_label="similarity")
+
+    if args.show_text:
+        print(f"\nRaw OCR text for top-{top_k} results:")
+        for rank, (_, cid) in enumerate(top, 1):
+            txt = ocr.get(cid, {}).get("raw_text", "(empty)")
+            print(f"\n  [{rank}] cheque_id={cid}")
+            print(f"  {'─'*60}")
+            for line in (txt or "").splitlines():
+                print(f"  {line}")
+    print()
+
+
+def cmd_filter(args):
+    """
+    Filter cheques by OCR field values (fast, no model needed).
+
+    All supplied filters are applied as case-insensitive substring matches.
+    Confidence threshold can also be applied.  Results are sorted by
+    extraction_confidence descending.
+    """
+    payee:      str | None = args.payee
+    bank:       str | None = args.bank
+    amount:     str | None = args.amount
+    date:       str | None = args.date
+    min_conf:   float      = args.min_confidence
+    top_k:      int        = args.top_k
+
+    if not any([payee, bank, amount, date, min_conf > 0]):
+        sys.exit("[ERROR] Provide at least one of: --payee, --bank, --amount, --date, --min-confidence")
+
+    print("\nLoading OCR features from online store …")
+    ocr = _load_all_ocr_features()
+    print(f"  Loaded {len(ocr)} cheques.")
+
+    def _matches(f: dict) -> bool:
+        if payee and payee.lower() not in (f.get("payee_name") or "").lower():
+            return False
+        if bank and bank.lower() not in (f.get("bank_name") or "").lower():
+            return False
+        if amount and amount not in (f.get("amt_in_figures") or ""):
+            return False
+        if date and date not in (f.get("cheque_date") or ""):
+            return False
+        if f.get("extraction_confidence", 0.0) < min_conf:
+            return False
+        return True
+
+    matched = [
+        (f.get("extraction_confidence", 0.0), cid)
+        for cid, f in ocr.items()
+        if _matches(f)
+    ]
+    matched.sort(reverse=True)
+
+    filters_desc = "  ".join(filter(None, [
+        f"payee~'{payee}'" if payee else None,
+        f"bank~'{bank}'" if bank else None,
+        f"amount~'{amount}'" if amount else None,
+        f"date~'{date}'" if date else None,
+        f"confidence≥{min_conf:.0%}" if min_conf > 0 else None,
+    ]))
+    print(f"\nFilter: {filters_desc}")
+    print(f"Matched {len(matched)} cheques (showing top {min(top_k, len(matched))}).")
+
+    _print_results_table(matched[:top_k], ocr, score_label="confidence")
+    print()
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
@@ -385,6 +598,38 @@ def main():
     p_search.add_argument("--split", default="train",
                           help="HuggingFace split for the query image.")
 
+    # text-search
+    p_tsearch = sub.add_parser(
+        "text-search",
+        help="Semantic search: rank cheques by similarity to a text description.",
+    )
+    p_tsearch.add_argument(
+        "--query", required=True,
+        help='Free-text description, e.g. "HDFC bank five thousand rupees".',
+    )
+    p_tsearch.add_argument("--top-k", type=int, default=5,
+                           help="Number of results (default: 5).")
+    p_tsearch.add_argument("--show-text", action="store_true",
+                           help="Also print raw OCR text for each result.")
+
+    # filter
+    p_filter = sub.add_parser(
+        "filter",
+        help="Filter cheques by OCR field values (no model needed).",
+    )
+    p_filter.add_argument("--payee",  default=None,
+                          help="Substring match on payee_name (case-insensitive).")
+    p_filter.add_argument("--bank",   default=None,
+                          help="Substring match on bank_name (case-insensitive).")
+    p_filter.add_argument("--amount", default=None,
+                          help="Substring match on amt_in_figures.")
+    p_filter.add_argument("--date",   default=None,
+                          help="Substring match on cheque_date.")
+    p_filter.add_argument("--min-confidence", type=float, default=0.0,
+                          help="Minimum extraction_confidence threshold (0–1, default: 0).")
+    p_filter.add_argument("--top-k", type=int, default=20,
+                          help="Max results to show (default: 20).")
+
     # sample
     p_sample = sub.add_parser("sample",
                                help="Print OCR results for a random sample.")
@@ -392,8 +637,14 @@ def main():
                           help="Number of random cheques to show (default: 10).")
 
     args = parser.parse_args()
-    dispatch = {"list": cmd_list, "lookup": cmd_lookup,
-                "search": cmd_search, "sample": cmd_sample}
+    dispatch = {
+        "list": cmd_list,
+        "lookup": cmd_lookup,
+        "search": cmd_search,
+        "text-search": cmd_text_search,
+        "filter": cmd_filter,
+        "sample": cmd_sample,
+    }
     dispatch[args.cmd](args)
 
 
