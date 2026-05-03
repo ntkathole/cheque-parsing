@@ -78,7 +78,7 @@ FIELD_MAP = {
 def evaluate(split: str, num_samples: int):
     print(f"\nLoading dataset split={split}, samples={num_samples} …")
     dataset = load_dataset(
-        "cheques_sample_data",
+        "shivalikasingh/cheques_sample_data",
         split=split,
         trust_remote_code=True,
     )

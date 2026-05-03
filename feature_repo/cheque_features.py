@@ -67,8 +67,8 @@ cheque_hf_source = RaySource(
     name="cheque_hf_source",
     reader_type="huggingface",
     reader_options={
-        "dataset_name": "cheques_sample_data",
-        "split":        "train[:5]",    # smoke-test slice; change to "train" for full run
+        "dataset_name": "shivalikasingh/cheques_sample_data",
+        "split":        "train",
     },
     timestamp_field="event_timestamp",
     description=(
